@@ -19,7 +19,8 @@
 //   SLOP_POD_TOKEN       the dispatch-minted pod token (the lease routes)
 //   SLOP_POD_MODE        stream | build (default build)
 //   SLOP_POD_HEARTBEAT_SECONDS / SLOP_POD_INSTANCE_ID — lease tuning
-//   SLOP_TWITCH_*        the streamer's Twitch credentials
+//   SLOP_TWITCH_*        the BOT's Twitch credentials (a second user,
+//                        separate from the streamer and the operator)
 //                        (SLOP_TWITCH_USERNAME + SLOP_TWITCH_OAUTH_TOKEN
 //                        required; SLOP_TWITCH_CLIENT_ID +
 //                        SLOP_TWITCH_BROADCASTER_ID optional — EventSub

@@ -97,6 +97,7 @@ export class Forwarder {
       getToken: getters.twitchToken ?? (() => process.env.SLOP_TWITCH_OAUTH_TOKEN ?? ''),
       getClientId: getters.twitchClientId ?? (() => process.env.SLOP_TWITCH_CLIENT_ID ?? ''),
       getBroadcasterId: getters.twitchBroadcasterId ?? (() => process.env.SLOP_TWITCH_BROADCASTER_ID ?? config.streamer),
+      getBotUsername: getters.twitchUsername ?? (() => process.env.SLOP_TWITCH_USERNAME ?? ''),
       onEvent: (event) => this.relay.push(event),
       url: options.eventSubUrl,
       log: this.log,

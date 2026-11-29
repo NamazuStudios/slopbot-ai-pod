@@ -123,9 +123,18 @@ export class EventSubClient {
   // sweep-and-retry cadence: 6 sweep rounds 5s apart, then one delayed
   // retry after 60s before conceding to the next reconnect]
   async subscribe(sessionId) {
-    const broadcasterId = this.getBroadcasterId();
-    if (!sessionId || !broadcasterId) {
-      this.log.warn('cannot subscribe yet — waiting for session welcome and broadcaster id');
+    if (!sessionId) {
+      this.log.warn('cannot subscribe yet — waiting for session welcome');
+      return;
+    }
+    // The bot is a SECOND user: the token is the bot's, the subscriptions
+    // target the streamer's channel. Resolve both ids from logins (a
+    // broadcasterId injected as a login is resolved too; a real numeric id
+    // passes through).
+    const broadcasterId = await this._resolveUserId(this.getBroadcasterId());
+    const moderatorId = (await this._resolveUserId(this.getBotUsername?.() ?? '')) || broadcasterId;
+    if (!broadcasterId) {
+      this.log.warn('cannot resolve the streamer\'s broadcaster id — EventSub dormant');
       return;
     }
 
@@ -175,8 +184,25 @@ export class EventSubClient {
     await createWithSweep(REDEMPTION_TYPE, '1', { broadcaster_user_id: broadcasterId });
     await createWithSweep(FOLLOW_TYPE, '2', {
       broadcaster_user_id: broadcasterId,
-      moderator_user_id: broadcasterId,
+      moderator_user_id: moderatorId,
     }, ' (follow captures live)');
+  }
+
+  /** Resolve a login (or pass through a numeric id) to a Twitch user id. */
+  async _resolveUserId(loginOrId) {
+    const value = (loginOrId ?? '').trim();
+    if (!value) return '';
+    if (/^\d+$/.test(value)) return value;
+    if (this._idCache?.[value]) return this._idCache[value];
+    const { status, body } = await this.helix(`/helix/users?login=${encodeURIComponent(value)}`);
+    const id = body?.data?.[0]?.id ?? '';
+    if (status === 200 && id) {
+      this._idCache = this._idCache ?? {};
+      this._idCache[value] = id;
+      return id;
+    }
+    this.log.warn(`could not resolve the Twitch id for ${value} (${status})`);
+    return '';
   }
 
   // [vendored: lib/eventsub.js stopKeepalive / resetKeepalive /
