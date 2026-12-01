@@ -136,9 +136,9 @@ NODEEOF
     }
     if (process.env.SLOP_DEFAULT_MODEL) cfg.model = process.env.SLOP_DEFAULT_MODEL;
     // The MCP surface (the generation-1 path never ran patch_config, so the
-    // merge lives here too): the ELM's tools for the agent. The token rides
-    // the custom header (the platform's JWT filter 403s Authorization:
-    // Bearer on the element's paths). v2's Mcp.RemoteConfig schema:
+    // merge lives here too): the ELM tools for the agent. The token rides
+    // the custom header (the platform JWT filter 403s Authorization:
+    // Bearer on the element paths). The v2 Mcp.RemoteConfig schema:
     // {type,url,headers,disabled,codemode} — no `enabled` key.
     const elm = process.env.SLOP_ELM_URL, oidc = process.env.SLOP_OIDC_TOKEN;
     if (elm && oidc) {
