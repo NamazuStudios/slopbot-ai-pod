@@ -57,7 +57,11 @@ NODEEOF
 }
 
 # --- generation 1: the multi-provider env scan ---
-PROVIDER_KEYS="$(env | grep -oE '^INFERENCE_API_KEY_[A-Za-z0-9_]+' | sed 's/^INFERENCE_API_KEY_//' | sort -u)"
+PROVIDER_KEYS="$(env | grep -oE '^INFERENCE_API_KEY_[A-Za-z0-9_]+' | sed 's/^INFERENCE_API_KEY_//' | sort -u || true)"
+if [ -n "$PROVIDER_KEYS" ] && ! command -v node >/dev/null 2>&1; then
+  log "FATAL: inference providers are configured but node is unavailable for the config merge"
+  exit 1
+fi
 if [ -n "$PROVIDER_KEYS" ]; then
   mkdir -p /workspace/slops/.opencode-state
   RUNTIME_CONFIG="/workspace/slops/.opencode-state/opencode.json"

@@ -23,6 +23,7 @@ RUN apt-get update \
       ca-certificates \
       curl \
       git \
+      nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # OpenCode v2 from its own install channel, version-pinned (deterministic
