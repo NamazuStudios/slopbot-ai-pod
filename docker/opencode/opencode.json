@@ -17,14 +17,10 @@
     }
   },
   "model": "hyper/prism",
-  "permission": {
-    "edit": "allow",
-    "webfetch": "allow",
-    "bash": {
-      "*": "ask"
-    },
-    "external_directory": {
-      "/workspace/slops/**": "allow"
-    }
-  }
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" },
+    { "action": "read", "resource": "*.env", "effect": "ask" },
+    { "action": "read", "resource": "*.env.*", "effect": "ask" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" }
+  ]
 }
