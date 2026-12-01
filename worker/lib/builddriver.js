@@ -97,7 +97,7 @@ export class BuildDriver {
     return session.id;
   }
 
-  async waitSessionIdle(sessionId, timeoutMs = 300_000) {
+  async waitSessionIdle(sessionId, timeoutMs = 900_000) {
     // The completion signal is the ELM's buildDone broadcast — the worker's
     // relay exits the pod (exit 0) when it fires, so this wait just holds
     // the loop while the agent works. Poll the session's liveness lightly.
