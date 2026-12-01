@@ -58,6 +58,8 @@ patch_config() { # <config-path> <host-override|-> <models-csv> <default-model|-
     // The MCP surface: the ELM's tools for the agent. The token rides the
     // custom header — the platform's JWT filter 403s every Authorization:
     // Bearer on the element's paths before the element's own validator runs.
+    // (v2's Mcp.RemoteConfig schema: {type,url,headers,disabled,codemode} —
+    // no `enabled` key; absent = enabled.)
     const elm = process.env.SLOP_ELM_URL, oidc = process.env.SLOP_OIDC_TOKEN;
     if (elm && oidc) {
       cfg.mcp = cfg.mcp ?? {};
@@ -65,7 +67,6 @@ patch_config() { # <config-path> <host-override|-> <models-csv> <default-model|-
         type: "remote",
         url: `${elm.replace(/\/+$/, "")}/slop/api/mcp`,
         headers: { "X-Slop-Oidc-Token": oidc },
-        enabled: true,
       };
     }
     if (defaultModel && defaultModel !== "-") cfg.model = defaultModel;
@@ -134,6 +135,20 @@ NODEEOF
       if (!cfg.provider[prov].models[modelId]) cfg.provider[prov].models[modelId] = {};
     }
     if (process.env.SLOP_DEFAULT_MODEL) cfg.model = process.env.SLOP_DEFAULT_MODEL;
+    // The MCP surface (the generation-1 path never ran patch_config, so the
+    // merge lives here too): the ELM's tools for the agent. The token rides
+    // the custom header (the platform's JWT filter 403s Authorization:
+    // Bearer on the element's paths). v2's Mcp.RemoteConfig schema:
+    // {type,url,headers,disabled,codemode} — no `enabled` key.
+    const elm = process.env.SLOP_ELM_URL, oidc = process.env.SLOP_OIDC_TOKEN;
+    if (elm && oidc) {
+      cfg.mcp = cfg.mcp ?? {};
+      cfg.mcp.slopbot = {
+        type: "remote",
+        url: `${elm.replace(/\/+$/, "")}/slop/api/mcp`,
+        headers: { "X-Slop-Oidc-Token": oidc },
+      };
+    }
     fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
   ' "$RUNTIME_CONFIG" "$PROVIDERS_JSON"
   export OPENCODE_CONFIG="$RUNTIME_CONFIG"
