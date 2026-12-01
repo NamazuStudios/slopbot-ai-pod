@@ -137,7 +137,7 @@ export class Forwarder {
       elmUrl: this.config.elmUrl ?? this.config.elementsUrl,
       oidcToken: process.env.SLOP_OIDC_TOKEN ?? '',
       opencodeUrl: 'http://127.0.0.1:4096',
-      opencodePassword: process.env.OPENCODE_SERVER_PASSWORD ?? '',
+      opencodePassword: process.env.SLOP_OPENCODE_PASSWORD ?? process.env.OPENCODE_SERVER_PASSWORD ?? '',
       mode: process.env.SLOP_POD_MODE ?? 'build',
     });
     this.buildDriver.run().catch((e) => log(`the build driver died: ${e.message}`));
