@@ -83,6 +83,11 @@ export function loadConfig(env = process.env) {
     elementsUrl,
     audience,
     expectedIssuer: optionalString(env, "SLOP_EXPECTED_ISSUER"),
+    // The discovery URL's override: the element as its OWN issuer serves
+    // the document at its RS root (<issuer>/.well-known/openid-configuration)
+    // — the instance's root path is unavailable to elements (the static
+    // handler filters dot-dirs), so the dispatch points here directly.
+    discoveryUrl: optionalString(env, "SLOP_OIDC_DISCOVERY_URL"),
     requiredScope: optionalString(env, "SLOP_REQUIRED_SCOPE"),
     discoveryTtlMs: optionalInt(env, "SLOP_DISCOVERY_TTL_MS", 5 * 60_000, { min: 1 }),
     jwksTtlMs: optionalInt(env, "SLOP_JWKS_TTL_MS", 5 * 60_000, { min: 1 }),

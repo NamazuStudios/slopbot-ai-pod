@@ -17,7 +17,9 @@ function log(level, message, extra = {}) {
 const config = loadConfig(process.env);
 
 const discovery = new OidcDiscovery({
-  elementsUrl: config.elementsUrl,
+  // The override wins: the element as its own issuer (the dispatch points
+  // SLOP_OIDC_DISCOVERY_URL at the element's RS root document).
+  elementsUrl: config.discoveryUrl || config.elementsUrl,
   ttlMs: config.discoveryTtlMs,
   expectedIssuer: config.expectedIssuer,
 });
