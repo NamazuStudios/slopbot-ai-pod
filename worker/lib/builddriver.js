@@ -67,27 +67,32 @@ export class BuildDriver {
   }
 
   async opencodeSession(brief) {
-    const auth = this.opencodePassword ? ['-u', `opencode:${this.opencodePassword}`] : [];
-    const hdrs = { 'Content-Type': 'application/json' };
+    // OpenCode v2's server API: routes under /api, responses ride a
+    // {data: …} envelope, the prompt body carries top-level `text`, and the
+    // password is enforced on every route (401 without it — probed live).
+    const hdrs = {
+      'Content-Type': 'application/json',
+      ...(this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from(`opencode:${this.opencodePassword}`).toString('base64') } : {}),
+    };
     // create the session
-    const created = await fetch(`${this.opencodeUrl}/session`, {
+    const created = await fetch(`${this.opencodeUrl}/api/session`, {
       method: 'POST', headers: hdrs,
       body: JSON.stringify({}),
     });
     if (!created.ok) throw new Error(`opencode /session: HTTP ${created.status}`);
-    const session = await created.json();
+    const session = (await created.json()).data;
     // the model: the brief's provider-qualified id → {providerID, modelID}
     const model = (brief?.model ?? '').includes('/')
       ? { providerID: brief.model.slice(0, brief.model.indexOf('/')), modelID: brief.model.slice(brief.model.indexOf('/') + 1) }
       : undefined;
-    const prompt = await fetch(`${this.opencodeUrl}/session/${session.id}/prompt_async`, {
+    const prompt = await fetch(`${this.opencodeUrl}/api/session/${session.id}/prompt`, {
       method: 'POST', headers: hdrs,
       body: JSON.stringify({
-        parts: [{ type: 'text', text: this.briefText(brief) }],
+        text: this.briefText(brief),
         ...(model ? { model } : {}),
       }),
     });
-    if (!prompt.ok && prompt.status !== 204) throw new Error(`opencode prompt: HTTP ${prompt.status}`);
+    if (!prompt.ok) throw new Error(`opencode prompt: HTTP ${prompt.status}`);
     this.log(`build driven into opencode session ${session.id} (model: ${brief?.model ?? 'default'})`);
     return session.id;
   }
@@ -100,7 +105,7 @@ export class BuildDriver {
     while (Date.now() < deadline && !this.stopped) {
       await sleep(this.pollMs);
       try {
-        const res = await fetch(`${this.opencodeUrl}/session/${sessionId}`, {
+        const res = await fetch(`${this.opencodeUrl}/api/session/${sessionId}`, {
           headers: this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from('opencode:' + this.opencodePassword).toString('base64') } : {},
         });
         if (res.status === 404) return true; // the session's gone — done
