@@ -21,6 +21,7 @@ import { IrcClient } from './irc.js';
 import { EventSubClient } from './eventsub.js';
 import { RelayServer } from './relay.js';
 import { PodLease } from './podlease.js';
+import { BuildDriver } from './builddriver.js';
 
 const LINGER_MS = 10 * 60_000; // ~10 minutes after stream end, then exit 0
 
@@ -128,6 +129,18 @@ export class Forwarder {
     this.irc.start();
     this.eventSub.start();
     log(`forwarder up for ${this.config.streamer} (channel #${this.config.channel}) — pushing captured events to each websocket client at /slop/relay/ws`);
+
+    // The build driver (build mode): the worker polls the ELM's MCP for a
+    // brief and drives an opencode session per build — the loop's missing
+    // link (the agent serves; the worker drives).
+    this.buildDriver = new BuildDriver({
+      elmUrl: this.config.elmUrl ?? this.config.elementsUrl,
+      oidcToken: process.env.SLOP_OIDC_TOKEN ?? '',
+      opencodeUrl: 'http://127.0.0.1:4096',
+      opencodePassword: process.env.OPENCODE_SERVER_PASSWORD ?? '',
+      mode: process.env.SLOP_POD_MODE ?? 'build',
+    });
+    this.buildDriver.run().catch((e) => log(`the build driver died: ${e.message}`));
 
     // Resolves when the linger after stream end has elapsed (or stop() was
     // called externally — SIGTERM).

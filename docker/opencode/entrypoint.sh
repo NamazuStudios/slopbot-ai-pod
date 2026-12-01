@@ -12,6 +12,10 @@ set -euo pipefail
 
 log() { printf '{"ts":"%s","component":"slopbot-opencode","message":"%s"}\n' "$(date -u +%FT%TZ)" "$1"; }
 
+# The server's password: the dispatch env (the ELM generates per pod) or a
+# per-boot random — either way the worker reads the SAME env for its calls.
+export OPENCODE_SERVER_PASSWORD="${SLOP_OPENCODE_PASSWORD:-$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+
 if [ -z "${HYPER_INFERENCE_KEY_FILE:-}" ] || [ ! -f "$HYPER_INFERENCE_KEY_FILE" ]; then
   log "FATAL: HYPER_INFERENCE_KEY_FILE must point at the mounted Hyper key secret (got '${HYPER_INFERENCE_KEY_FILE:-unset}')"
   exit 1
