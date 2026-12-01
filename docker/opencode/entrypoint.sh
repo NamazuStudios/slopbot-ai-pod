@@ -71,7 +71,6 @@ if [ -n "$PROVIDER_KEYS" ]; then
     const fs = require("fs");
     const defaults = {
       hyper: "https://hyper.charm.land/v1",
-      openai: "https://api.openai.com/v1",
       anthropic: "https://api.anthropic.com/v1",
       openrouter: "https://openrouter.ai/api/v1",
       groq: "https://api.groq.com/openai/v1",
