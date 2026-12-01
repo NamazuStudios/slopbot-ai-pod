@@ -24,47 +24,112 @@ fi
 export HYPER_API_KEY
 HYPER_API_KEY="$(tr -d '\r\n' < "$HYPER_INFERENCE_KEY_FILE")"
 
-# The inference override (the ELM's control panel → the dispatch env): a
-# custom API key replaces the Hyper key, and a custom host rewrites the
-# baked baseURL. Empty/unset = the baked Hyper default stands.
-if [ -n "${SLOP_INFERENCE_API_KEY:-}" ]; then
-  export HYPER_API_KEY="$SLOP_INFERENCE_API_KEY"
-  log "inference key overridden from the dispatch env (SLOP_INFERENCE_API_KEY)"
-fi
-if [ -n "${SLOP_INFERENCE_HOST:-}" ] || [ -n "${SLOP_APPROVED_MODELS:-}" ]; then
+# The inference override (the ELM's control panel → the dispatch env), in
+# two generations:
+#   1. The multi-provider contract: INFERENCE_API_KEY_<P> /
+#      INFERENCE_HOST_<P> per provider + SLOP_APPROVED_MODELS
+#      (provider-qualified) + SLOP_DEFAULT_MODEL. When ANY
+#      INFERENCE_API_KEY_* exists the provider map is REBUILT from the
+#      envs — the baked "hyper" entry is the fallback only when the env
+#      set is empty.
+#   2. The legacy flat shorthand: SLOP_INFERENCE_HOST / SLOP_INFERENCE_API_KEY
+#      — the single "hyper" entry's overrides (kept for an older ELM).
+# Endpoints default per provider (the table lives inside the node patcher —
+# it reads the env directly); a custom provider needs both fields.
+
+patch_config() { # <config-path> <host-override|-> <models-csv> <default-model|->
+  PATCH_HOST="$2" PATCH_MODELS="$3" PATCH_DEFAULT="$4" PATCH_PATH="$1" node <<'NODEEOF'
+    const fs = require("fs");
+    const host = process.env.PATCH_HOST, modelsCsv = process.env.PATCH_MODELS, defaultModel = process.env.PATCH_DEFAULT;
+    const cfg = JSON.parse(fs.readFileSync(process.env.PATCH_PATH, "utf8"));
+    cfg.provider = cfg.provider ?? {};
+    for (const [name, prov] of Object.entries(cfg.provider)) {
+      if (host && host !== "-" && prov.options?.baseURL) prov.options.baseURL = host;
+      for (const m of (modelsCsv ?? "").split(",").map(s => s.trim()).filter(Boolean)) {
+        // Provider-qualified ids group under their provider; bare ids ride
+        // the baked/default provider (the merge never drops the defaults).
+        if (!m.includes("/") && prov.models) if (!prov.models[m]) prov.models[m] = {};
+      }
+    }
+    if (defaultModel && defaultModel !== "-") cfg.model = defaultModel;
+    fs.writeFileSync(process.env.PATCH_PATH, JSON.stringify(cfg, null, 2));
+NODEEOF
+}
+
+# --- generation 1: the multi-provider env scan ---
+PROVIDER_KEYS="$(env | grep -oE '^INFERENCE_API_KEY_[A-Za-z0-9_]+' | sed 's/^INFERENCE_API_KEY_//' | sort -u)"
+if [ -n "$PROVIDER_KEYS" ]; then
+  mkdir -p /workspace/slops/.opencode-state
+  RUNTIME_CONFIG="/workspace/slops/.opencode-state/opencode.json"
+  cp "${OPENCODE_CONFIG}" "$RUNTIME_CONFIG"
+  # node scans the env directly (the keys/values never round-trip through argv)
+  PROVIDERS_JSON="$(CONFIG_PATH="$RUNTIME_CONFIG" node <<'NODEEOF'
+    const fs = require("fs");
+    const defaults = {
+      hyper: "https://hyper.charm.land/v1",
+      openai: "https://api.openai.com/v1",
+      anthropic: "https://api.anthropic.com/v1",
+      openrouter: "https://openrouter.ai/api/v1",
+      groq: "https://api.groq.com/openai/v1",
+      mistral: "https://api.mistral.ai/v1",
+      deepseek: "https://api.deepseek.com/v1",
+      ollama: "http://localhost:11434/v1",
+    };
+    const out = {};
+    for (const [k, key] of Object.entries(process.env)) {
+      if (!k.startsWith("INFERENCE_API_KEY_")) continue;
+      const suffix = k.slice("INFERENCE_API_KEY_".length);
+      const name = suffix.toLowerCase().replace(/_/g, "-");
+      const baseURL = process.env["INFERENCE_HOST_" + suffix] || defaults[name];
+      if (!baseURL) {
+        console.error(`FATAL: no endpoint for provider "${name}" — set INFERENCE_HOST_${suffix} (a custom provider needs its host)`);
+        process.exit(3);
+      }
+      out[name] = { npm: "@ai-sdk/openai-compatible", name, options: { baseURL, apiKey: key } };
+    }
+    process.stdout.write(JSON.stringify(out));
+NODEEOF
+  )"
+  if [ -z "$PROVIDERS_JSON" ]; then
+    log "FATAL: the provider env expansion failed (see the node error above)"
+    exit 1
+  fi
+  node -e '
+    const fs = require("fs");
+    const [p, providersJson] = process.argv.slice(1);
+    const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+    cfg.provider = providersJson ? JSON.parse(providersJson) : cfg.provider;
+    // Bare catalog ids ride the DEFAULT provider: the provider of the
+    // default model, then hyper, then the first present.
+    const dm = process.env.SLOP_DEFAULT_MODEL ?? "";
+    const dmProv = dm.includes("/") ? dm.slice(0, dm.indexOf("/")) : "";
+    const bareTarget = (dmProv && cfg.provider[dmProv]) ? dmProv
+      : (cfg.provider.hyper ? "hyper" : (Object.keys(cfg.provider)[0] ?? ""));
+    for (const m of (process.env.SLOP_APPROVED_MODELS ?? "").split(",").map(s => s.trim()).filter(Boolean)) {
+      const slash = m.indexOf("/");
+      const prov = slash > 0 ? m.slice(0, slash) : bareTarget;
+      const modelId = slash > 0 ? m.slice(slash + 1) : m; // the models map keys are BARE ids
+      if (!prov || !cfg.provider[prov] || !modelId) continue;
+      cfg.provider[prov].models = cfg.provider[prov].models ?? {};
+      if (!cfg.provider[prov].models[modelId]) cfg.provider[prov].models[modelId] = {};
+    }
+    if (process.env.SLOP_DEFAULT_MODEL) cfg.model = process.env.SLOP_DEFAULT_MODEL;
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
+  ' "$RUNTIME_CONFIG" "$PROVIDERS_JSON"
+  export OPENCODE_CONFIG="$RUNTIME_CONFIG"
+  log "the provider map rebuilt from the dispatch env ($(echo "$PROVIDER_KEYS" | wc -l) providers); approved models: ${SLOP_APPROVED_MODELS:-none}; default: ${SLOP_DEFAULT_MODEL:-the config default}"
+elif [ -n "${SLOP_INFERENCE_HOST:-}" ] || [ -n "${SLOP_APPROVED_MODELS:-}" ]; then
+  # --- generation 2: the legacy flat shorthand (an older ELM) ---
   HOST="${SLOP_INFERENCE_HOST:-}"
   MODELS="${SLOP_APPROVED_MODELS:-}"
   [ -n "$HOST" ] && log "inference host overridden from the dispatch env: $HOST"
   [ -n "$MODELS" ] && log "approved models from the dispatch env: $MODELS"
-  MODELS="${SLOP_APPROVED_MODELS:-}"
-  # Rewrite the baked config's baseURL in place (the OPENCODE_CONFIG file is
-  # the image's baked copy mounted read-only in some deployments — patch a
-  # copy to the writable state and repoint when the in-place write fails).
   if command -v node >/dev/null 2>&1; then
-    node -e '
-      const fs = require("fs");
-      const p = process.argv[1], host = process.argv[2], models = (process.argv[3] ?? "").split(",").map(s => s.trim()).filter(Boolean);
-      const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
-      for (const [name, prov] of Object.entries(cfg.provider ?? {})) {
-        if (host && prov.options?.baseURL) prov.options.baseURL = host;
-        // The approved-model catalog: each model becomes runnable on the
-        // provider (merge — never drop the baked defaults).
-        for (const m of models) if (!prov.models[m]) prov.models[m] = {};
-      }
-      fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
-    ' "${OPENCODE_CONFIG}" "$HOST" "$MODELS" || {
+    mkdir -p /workspace/slops/.opencode-state
+    patch_config "${OPENCODE_CONFIG}" "${HOST:--}" "$MODELS" "-" || {
       RUNTIME_CONFIG="/workspace/slops/.opencode-state/opencode.json"
       cp "${OPENCODE_CONFIG}" "$RUNTIME_CONFIG"
-      node -e '
-        const fs = require("fs");
-        const p = process.argv[1], host = process.argv[2], models = (process.argv[3] ?? "").split(",").map(s => s.trim()).filter(Boolean);
-        const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
-        for (const [name, prov] of Object.entries(cfg.provider ?? {})) {
-          if (host && prov.options?.baseURL) prov.options.baseURL = host;
-          for (const m of models) if (!prov.models[m]) prov.models[m] = {};
-        }
-        fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
-      ' "$RUNTIME_CONFIG" "$HOST" "$MODELS"
+      patch_config "$RUNTIME_CONFIG" "${HOST:--}" "$MODELS" "-"
       export OPENCODE_CONFIG="$RUNTIME_CONFIG"
     }
     log "patched the opencode config (baseURL → ${HOST:-unchanged}; approved models: ${MODELS:-none added})"
