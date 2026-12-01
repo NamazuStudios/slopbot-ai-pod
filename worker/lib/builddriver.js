@@ -29,11 +29,14 @@ export class BuildDriver {
   get enabled() { return this.mode === 'build' && this.elmUrl && this.token; }
 
   async mcpCall(name, args = {}) {
+    // The token rides X-Slop-Oidc-Token: the platform's JWT filter 403s
+    // every Authorization: Bearer on the element's paths before the
+    // element's own validator runs.
     const res = await fetch(`${this.elmUrl}/slop/api/mcp`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.token}`,
+        'X-Slop-Oidc-Token': this.token,
       },
       body: JSON.stringify({
         jsonrpc: '2.0', id: Math.random().toString(36).slice(2, 8),

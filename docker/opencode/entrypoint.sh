@@ -55,6 +55,19 @@ patch_config() { # <config-path> <host-override|-> <models-csv> <default-model|-
         if (!m.includes("/") && prov.models) if (!prov.models[m]) prov.models[m] = {};
       }
     }
+    // The MCP surface: the ELM's tools for the agent. The token rides the
+    // custom header — the platform's JWT filter 403s every Authorization:
+    // Bearer on the element's paths before the element's own validator runs.
+    const elm = process.env.SLOP_ELM_URL, oidc = process.env.SLOP_OIDC_TOKEN;
+    if (elm && oidc) {
+      cfg.mcp = cfg.mcp ?? {};
+      cfg.mcp.slopbot = {
+        type: "remote",
+        url: `${elm.replace(/\/+$/, "")}/slop/api/mcp`,
+        headers: { "X-Slop-Oidc-Token": oidc },
+        enabled: true,
+      };
+    }
     if (defaultModel && defaultModel !== "-") cfg.model = defaultModel;
     fs.writeFileSync(process.env.PATCH_PATH, JSON.stringify(cfg, null, 2));
 NODEEOF
