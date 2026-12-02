@@ -149,6 +149,7 @@ export class BuildDriver {
     const deadline = Date.now() + timeoutMs;
     let lastLive = Date.now();
     let lastCount = -1;
+    let lastPing = 0;
     while (Date.now() < deadline && !this.stopped) {
       await sleep(this.pollMs);
       let live = 0;
@@ -176,6 +177,14 @@ export class BuildDriver {
         warn(`the message poll failed: ${e.message}`);
       }
       if (live) lastLive = Math.max(lastLive, live);
+      // The liveness heartbeat: the agent's build phases (reading the
+      // contract, writing the slop, testing locally) make ZERO MCP calls
+      // for minutes — without this ping the engine's idle watchdog
+      // false-killed healthy builds on MCP silence alone (seen live).
+      if (live && Date.now() - lastPing > 30_000) {
+        lastPing = Date.now();
+        try { await this.mcpCall('builds.alive', {}); } catch (e) { warn(`the alive ping failed: ${e.message}`); }
+      }
       if (Date.now() - lastLive > 180_000) {
         warn(`the session stalled (no liveness for 3 min) — interrupting`);
         try {
