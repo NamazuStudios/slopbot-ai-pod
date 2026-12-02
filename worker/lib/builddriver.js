@@ -67,13 +67,50 @@ export class BuildDriver {
     ].filter(Boolean).join('\n');
   }
 
+  /** The Basic auth headers for the opencode server (the v2 server 401s without it). */
+  get authHdrs() {
+    return this.opencodePassword
+      ? { 'authorization': 'Basic ' + Buffer.from(`opencode:${this.opencodePassword}`).toString('base64') }
+      : {};
+  }
+
+  /** The build's cost report — the driver reads the opencode session's
+   * actuals after the turn and reports via the builds.metrics MCP tool
+   * (the agent never sees its own session's cost). Best-effort: a lost
+   * report never fails a build. */
+  async reportMetrics(itemId, sessionId, model) {
+    if (!itemId) return;
+    try {
+      const res = await fetch(`${this.opencodeUrl}/api/session/${sessionId}`, {
+        headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) return;
+      const s = (await res.json()).data;
+      const dur = s.time?.created && s.time?.updated ? s.time.updated - s.time.created : undefined;
+      await this.mcpCall('builds.metrics', {
+        itemId,
+        model,
+        durationMs: dur,
+        tokensIn: s.tokens?.input,
+        tokensOut: s.tokens?.output,
+        tokensReasoning: s.tokens?.reasoning,
+        cacheRead: s.tokens?.cache?.read,
+        cacheWrite: s.tokens?.cache?.write,
+        costUsd: s.cost,
+      });
+      this.log(`build metrics reported (${itemId}: $${(s.cost ?? 0).toFixed(4)}, ${dur != null ? Math.round(dur / 1000) + 's' : 'unknown duration'})`);
+    } catch (e) {
+      warn(`the metrics report failed: ${e.message}`);
+    }
+  }
+
   async opencodeSession(brief) {
     // OpenCode v2's server API: routes under /api, responses ride a
     // {data: …} envelope, the prompt body carries top-level `text`, and the
     // password is enforced on every route (401 without it — probed live).
     const hdrs = {
       'Content-Type': 'application/json',
-      ...(this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from(`opencode:${this.opencodePassword}`).toString('base64') } : {}),
+      ...this.authHdrs,
     };
     // create the session
     const created = await fetch(`${this.opencodeUrl}/api/session`, {
@@ -154,6 +191,7 @@ export class BuildDriver {
         this.log('a brief is available — driving opencode');
         const sessionId = await this.opencodeSession(brief);
         const outcome = await this.waitSessionIdle(sessionId);
+        await this.reportMetrics(brief.itemId ?? brief.id, sessionId, brief?.model);
         if (outcome === 'stalled') {
           // The turn died mid-flight (the model stream hung — seen live
           // repeatedly at 25-50 messages). The generation slot still holds
