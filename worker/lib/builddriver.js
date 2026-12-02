@@ -1,18 +1,33 @@
 // The build-mode driver: the worker holds the OIDC token and sits next to
 // the opencode server — it polls the ELM's MCP for a brief, then drives an
-// opencode session to execute it. The agent's own MCP calls (builds.next,
-// slops.create) go through the security proxy (the JWT validated against
-// the element's JWKS).
+// opencode session to execute it. The agent's own MCP calls (slops.create)
+// go through the security proxy (the JWT validated against the element's
+// JWKS).
 //
-// Loop: MCP builds.next → a brief? → POST /session + prompt_async (the
-// model: the brief's provider-qualified id) → wait for the session to go
-// idle → the ELM's buildDone broadcast exits the pod via the relay.
+// Loop: MCP builds.next → a brief? → POST /session + prompt (the model: the
+// brief's provider-qualified id) → the NUDGE loop: watch the session's
+// liveness; a quiet session gets interrupted + told to "keep working, big
+// dawg" (the designer's field-tested phrase — a resume keeps the agent's
+// whole context, a fresh session would throw it away); nudges that can't
+// revive it within the consecutive-stall window fail the build honestly
+// (the mulligan credits back). The completion check polls builds.status —
+// 'complete' breaks the loop and the ELM's buildDone exits the pod.
 
 import { log } from './lease-log.js';
 
 const warn = (...parts) => console.warn('[build-driver]', ...parts);
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// The nudge knobs (the designer's ruling): a quiet session is nudged every
+// ~45s (the 30-60s window); nudges that don't revive it within 10 minutes
+// of CONSECUTIVE quiet fail the build; the 12-minute absolute ceiling is
+// the backstop above everything.
+const NUDGE_EVERY_MS = 45_000;
+const NUDGE_STALL_LIMIT_MS = 600_000;
+const BUILD_CEILING_MS = 720_000;
+const NUDGE_TEXT = 'keep working, big dawg — finish the slop and call slops.create. Do not start over.';
+const HEARTBEAT_MS = 30_000;
 
 export class BuildDriver {
   constructor(config, options = {}) {
@@ -140,67 +155,144 @@ export class BuildDriver {
     return session.id;
   }
 
-  async waitSessionIdle(sessionId, timeoutMs = 480_000) {
-    // The completion signal is the ELM's buildDone broadcast — the worker's
-    // relay exits the pod (exit 0) when it fires, so this wait just holds
-    // the loop while the agent works. The STALL detector watches TWO
-    // liveness signals — the session's time.updated (ticks on streaming
-    // activity, even mid-reasoning) and the messages' last timestamp/count —
-    // and only declares death when BOTH go quiet: a message-count-only
-    // detector false-positived on a long reasoning stretch (a healthy turn
-    // emits no new MESSAGE for minutes while it thinks). A true stall (the
-    // opencode v2 provider stream hangs with no timeout — seen live on both
-    // providers) interrupts and returns 'stalled' for the retry loop.
-    const deadline = Date.now() + timeoutMs;
-    let lastLive = Date.now();
-    let lastCount = -1;
-    let lastPing = 0;
+  /** The session's liveness, from the AGENT's own output — user prompts
+   * (the initial brief AND the nudges) never count, or every nudge would
+   * look like life and the consecutive-stall bound could never accumulate.
+   * Live = a new agent/tool message since the previous poll, or any tool
+   * part still in the 'running' state. */
+  async liveness(sessionId, lastAgentMsg) {
+    try {
+      const m = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/message`, {
+        headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
+      });
+      if (m.status === 404) return { gone: true };
+      if (!m.ok) return { live: false };
+      const msgs = (await m.json()).data ?? [];
+      let latest = 0, runningTool = null;
+      for (const msg of msgs) {
+        if (msg.type === 'user' || msg.role === 'user') continue;
+        const t = Math.max(
+          msg.time?.created ?? (typeof msg.time === 'number' ? msg.time : 0),
+          msg.time?.updated ?? 0,
+        );
+        latest = Math.max(latest, t);
+        for (const p of (msg.content ?? [])) {
+          if (p.type === 'tool' && p.state?.status === 'running') {
+            runningTool = runningTool == null ? (p.id ?? true) : runningTool;
+          }
+        }
+      }
+      // runningTool returns the first running tool's id (or true); the CALLER
+      // trusts it only briefly — an interrupted tool can stay 'running' in
+      // the record forever, so a running state older than 5 minutes (with
+      // no other signal) is NOT proof of life.
+      return { live: runningTool != null || latest > lastAgentMsg, latest, runningTool };
+    } catch (e) {
+      warn(`the liveness poll failed: ${e.message}`);
+      return { live: false }; // an unreachable server is NOT proof of life
+    }
+  }
+
+  /** The nudge: kill the hung model call, tell the agent to keep working.
+   * The resumed turn MUST carry the build's model — a bare prompt falls
+   * back to the server's config default (hyper/prism), the wrong model. */
+  async nudge(sessionId, model) {
+    const hdrs = { 'Content-Type': 'application/json', ...this.authHdrs };
+    try {
+      await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
+        method: 'POST', headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
+      });
+    } catch (_) { /* best-effort — the interrupt's failure doesn't stop the nudge */ }
+    const prompt = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/prompt`, {
+      method: 'POST', headers: hdrs, signal: AbortSignal.timeout(30_000),
+      body: JSON.stringify({ text: NUDGE_TEXT, ...(model ? { model } : {}) }),
+    });
+    if (!prompt.ok) warn(`the nudge prompt: HTTP ${prompt.status}`);
+  }
+
+  /** The build's status via the ELM (also the driver's liveness heartbeat —
+   * the engine's idle watchdog stays fed while the driver shepherds, live
+   * or stalling; it only ever fires on a DEAD driver). */
+  async buildStatus(itemId) {
+    try {
+      const res = await this.mcpCall('builds.status', { itemId });
+      const t = res?.content?.[0]?.text ?? '{}';
+      return JSON.parse(t);
+    } catch (e) {
+      warn(`the status poll failed: ${e.message}`);
+      return null;
+    }
+  }
+
+  /** One session per build — nudged until it completes, fails, or exhausts
+   * the designer's bounds (10 min of consecutive quiet, or the 12-minute
+   * absolute ceiling). NEVER re-driven: a fresh session would throw away
+   * everything the agent already did. */
+  async driveSession(brief) {
+    const itemId = brief.itemId ?? brief.id;
+    const model = (brief?.model ?? '').includes('/')
+      ? { providerID: brief.model.slice(0, brief.model.indexOf('/')), modelID: brief.model.slice(brief.model.indexOf('/') + 1) }
+      : undefined;
+    const sessionId = await this.opencodeSession(brief);
+    const deadline = Date.now() + BUILD_CEILING_MS;
+    let stallSince = null;    // when the current quiet stretch began (null = the session's live)
+    let runningSince = null;  // when we first saw the current tool enter 'running'
+    let lastNudge = 0;
+    let lastBeat = 0;
+    let nudges = 0;
+    let lastAgentMsg = 0;     // the newest agent message timestamp we've seen
+    this.log(`driving ${sessionId} — the nudge loop is up (${NUDGE_EVERY_MS / 1000}s nudges, ${NUDGE_STALL_LIMIT_MS / 60_000} min stall limit, ${BUILD_CEILING_MS / 60_000} min ceiling)`);
     while (Date.now() < deadline && !this.stopped) {
       await sleep(this.pollMs);
-      let live = 0;
-      try {
-        const s = await fetch(`${this.opencodeUrl}/api/session/${sessionId}`, {
-          headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
-        });
-        if (s.status === 404) return true; // the session's gone — done
-        if (s.ok) live = Math.max(live, (await s.json()).data?.time?.updated ?? 0);
-      } catch (e) {
-        warn(`the session poll failed: ${e.message}`);
-      }
-      try {
-        const m = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/message`, {
-          headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
-        });
-        if (m.status === 404) return true;
-        if (m.ok) {
-          const msgs = (await m.json()).data ?? [];
-          const lastT = msgs.length ? (msgs[msgs.length - 1]?.time?.created ?? 0) : 0;
-          live = Math.max(live, lastT, msgs.length !== lastCount ? Date.now() : 0);
-          lastCount = msgs.length;
+      // The heartbeat + the completion check — 'complete' breaks the loop,
+      // 'failed' means the ELM already decided (the watchdog or a fail call).
+      if (Date.now() - lastBeat >= HEARTBEAT_MS) {
+        lastBeat = Date.now();
+        const st = await this.buildStatus(itemId);
+        if (st && (st.status === 'complete' || st.status === 'failed')) {
+          await this.reportMetrics(itemId, sessionId, brief?.model);
+          return st.status;
         }
-      } catch (e) {
-        warn(`the message poll failed: ${e.message}`);
       }
-      if (live) lastLive = Math.max(lastLive, live);
-      // The liveness heartbeat: the agent's build phases (reading the
-      // contract, writing the slop, testing locally) make ZERO MCP calls
-      // for minutes — without this ping the engine's idle watchdog
-      // false-killed healthy builds on MCP silence alone (seen live).
-      if (live && Date.now() - lastPing > 30_000) {
-        lastPing = Date.now();
-        try { await this.mcpCall('builds.alive', {}); } catch (e) { warn(`the alive ping failed: ${e.message}`); }
+      const sig = await this.liveness(sessionId, lastAgentMsg);
+      if (sig.gone) {
+        this.log('the session is gone (the server dropped it) — the ELM decides');
+        return 'gone';
       }
-      if (Date.now() - lastLive > 180_000) {
-        warn(`the session stalled (no liveness for 3 min) — interrupting`);
-        try {
-          await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
-            method: 'POST', headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
-          });
-        } catch (_) { /* best-effort — the session's going away either way */ }
-        return 'stalled';
+      if (sig.latest > lastAgentMsg) {
+        lastAgentMsg = sig.latest;
+        runningSince = null;  // fresh agent output — the running trust resets
+        stallSince = null;    // the agent spoke — the consecutive clock resets
+        continue;
+      }
+      if (sig.runningTool != null) {
+        // A tool executing is alive by definition — but only TRUST the state
+        // for 5 minutes (an interrupted tool stays 'running' in the record
+        // forever; the interrupt+re-prompt is the remedy for those too).
+        runningSince ??= Date.now();
+        if (Date.now() - runningSince < 300_000) { stallSince = null; continue; }
+        this.log(`a tool has been 'running' for 5+ min with no agent output — treating it as dead`);
+        runningSince = null;  // fall through to the quiet path (the nudge's interrupt clears it)
+      } else {
+        runningSince = null;
+      }
+      // Quiet.
+      if (stallSince == null) stallSince = Date.now();
+      if (Date.now() - stallSince >= NUDGE_STALL_LIMIT_MS) {
+        this.log(`${nudges} nudges didn't revive it — ${NUDGE_STALL_LIMIT_MS / 60_000} min of consecutive quiet: failing the build`);
+        await this.reportMetrics(itemId, sessionId, brief?.model);
+        return 'stalled-out';
+      }
+      if (Date.now() - lastNudge >= NUDGE_EVERY_MS) {
+        lastNudge = Date.now();
+        nudges++;
+        this.log(`stalled ${Math.round((Date.now() - stallSince) / 1000)}s — nudge #${nudges} (keep working, big dawg)`);
+        await this.nudge(sessionId, model);
       }
     }
-    return 'idle';
+    this.log('the 12-minute ceiling hit — failing the build');
+    await this.reportMetrics(itemId, sessionId, brief?.model);
+    return 'ceiling';
   }
 
   async run() {
@@ -216,28 +308,15 @@ export class BuildDriver {
         const text = result?.content?.[0]?.text ?? '';
         let brief = null;
         try { brief = text ? JSON.parse(text) : null; } catch (_) { brief = text ? { prompt: text } : null; }
-        if (!brief || brief.empty || brief.none) { this.stallRun = 0; await sleep(this.pollMs); continue; }
+        if (!brief || brief.empty || brief.none) { await sleep(this.pollMs); continue; }
         this.log('a brief is available — driving opencode');
-        const sessionId = await this.opencodeSession(brief);
-        const outcome = await this.waitSessionIdle(sessionId);
-        await this.reportMetrics(brief.itemId ?? brief.id, sessionId, brief?.model);
-        if (outcome === 'stalled') {
-          // The turn died mid-flight (the model stream hung — seen live
-          // repeatedly at 25-50 messages). The generation slot still holds
-          // the brief, so builds.next re-serves it: drive a FRESH session —
-          // a free retry. Three consecutive stalls = the agent can't finish
-          // this build: fail it honestly (the mulligan credits the burn back).
-          this.stallRun = (this.stallRun ?? 0) + 1;
-          if (this.stallRun >= 3) {
-            this.log('3 consecutive stalled sessions — failing the build');
-            try { await this.mcpCall('builds.fail', { reason: 'the agent stalled in 3 consecutive sessions' }); } catch (e) { warn(`builds.fail: ${e.message}`); }
-            this.stallRun = 0;
-          }
-          await sleep(this.pollMs);
-          continue;
+        const outcome = await this.driveSession(brief);
+        this.log(`the drive outcome: ${outcome}`);
+        if (outcome === 'stalled-out') {
+          try { await this.mcpCall('builds.fail', { reason: 'the agent stalled — the nudges did not revive it within 10 minutes' }); } catch (e) { warn(`builds.fail: ${e.message}`); }
+        } else if (outcome === 'ceiling') {
+          try { await this.mcpCall('builds.fail', { reason: 'the build exceeded the 12-minute ceiling' }); } catch (e) { warn(`builds.fail: ${e.message}`); }
         }
-        this.stallRun = 0;
-        this.log('the session went idle — the ELM decides (the buildDone exits the pod)');
         await sleep(this.pollMs);
       } catch (e) {
         warn(`the loop: ${e.message}`);
