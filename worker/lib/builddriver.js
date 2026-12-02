@@ -34,6 +34,7 @@ export class BuildDriver {
     // element's own validator runs.
     const res = await fetch(`${this.elmUrl}/slop/api/mcp`, {
       method: 'POST',
+      signal: AbortSignal.timeout(30_000),
       headers: {
         'Content-Type': 'application/json',
         'X-Slop-Oidc-Token': this.token,
@@ -76,7 +77,7 @@ export class BuildDriver {
     };
     // create the session
     const created = await fetch(`${this.opencodeUrl}/api/session`, {
-      method: 'POST', headers: hdrs,
+      method: 'POST', headers: hdrs, signal: AbortSignal.timeout(60_000),
       body: JSON.stringify({}),
     });
     if (!created.ok) throw new Error(`opencode /session: HTTP ${created.status}`);
@@ -86,7 +87,7 @@ export class BuildDriver {
       ? { providerID: brief.model.slice(0, brief.model.indexOf('/')), modelID: brief.model.slice(brief.model.indexOf('/') + 1) }
       : undefined;
     const prompt = await fetch(`${this.opencodeUrl}/api/session/${session.id}/prompt`, {
-      method: 'POST', headers: hdrs,
+      method: 'POST', headers: hdrs, signal: AbortSignal.timeout(60_000),
       body: JSON.stringify({
         text: this.briefText(brief),
         ...(model ? { model } : {}),
@@ -100,17 +101,42 @@ export class BuildDriver {
   async waitSessionIdle(sessionId, timeoutMs = 900_000) {
     // The completion signal is the ELM's buildDone broadcast — the worker's
     // relay exits the pod (exit 0) when it fires, so this wait just holds
-    // the loop while the agent works. Poll the session's liveness lightly.
+    // the loop while the agent works. Poll the session's MESSAGES: the
+    // count is the progress signal — a turn that produces no new message
+    // for 10 minutes is DEAD (the model stream hung, seen live: the agent
+    // went silent mid-build and sat there for hours). Interrupt it, fail
+    // the build (the mulligan credits the burn back), let the queue drain.
     const deadline = Date.now() + timeoutMs;
+    const pollHdrs = this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from('opencode:' + this.opencodePassword).toString('base64') } : {};
+    let lastCount = -1, lastChange = Date.now();
     while (Date.now() < deadline && !this.stopped) {
       await sleep(this.pollMs);
+      let count = null;
       try {
-        const res = await fetch(`${this.opencodeUrl}/api/session/${sessionId}`, {
-          headers: this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from('opencode:' + this.opencodePassword).toString('base64') } : {},
+        const res = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/message`, {
+          headers: pollHdrs, signal: AbortSignal.timeout(15_000),
         });
         if (res.status === 404) return true; // the session's gone — done
+        if (res.ok) count = ((await res.json()).data ?? []).length;
       } catch (e) {
         warn(`the session poll failed: ${e.message}`);
+      }
+      if (count != null) {
+        if (count !== lastCount) { lastCount = count; lastChange = Date.now(); }
+        if (Date.now() - lastChange > 600_000) {
+          warn(`the session stalled (${lastCount} messages, no change for 10 min) — interrupting + failing the build`);
+          try {
+            await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
+              method: 'POST', headers: pollHdrs, signal: AbortSignal.timeout(15_000),
+            });
+          } catch (_) { /* best-effort — the session's going away either way */ }
+          try {
+            await this.mcpCall('builds.fail', { reason: 'the agent session stalled — no output for 10 minutes' });
+          } catch (e) {
+            warn(`builds.fail: ${e.message}`);
+          }
+          return false;
+        }
       }
     }
     return false;
