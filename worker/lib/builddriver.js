@@ -138,37 +138,52 @@ export class BuildDriver {
   async waitSessionIdle(sessionId, timeoutMs = 480_000) {
     // The completion signal is the ELM's buildDone broadcast — the worker's
     // relay exits the pod (exit 0) when it fires, so this wait just holds
-    // the loop while the agent works. Poll the session's MESSAGES: the
-    // count is the progress signal — a turn that produces no new message
-    // for 3 minutes is DEAD (the model stream hung, seen live: the agent
-    // went silent mid-build and sat there for hours). Interrupt it, fail
-    // the build (the mulligan credits the burn back), let the queue drain.
+    // the loop while the agent works. The STALL detector watches TWO
+    // liveness signals — the session's time.updated (ticks on streaming
+    // activity, even mid-reasoning) and the messages' last timestamp/count —
+    // and only declares death when BOTH go quiet: a message-count-only
+    // detector false-positived on a long reasoning stretch (a healthy turn
+    // emits no new MESSAGE for minutes while it thinks). A true stall (the
+    // opencode v2 provider stream hangs with no timeout — seen live on both
+    // providers) interrupts and returns 'stalled' for the retry loop.
     const deadline = Date.now() + timeoutMs;
-    const pollHdrs = this.opencodePassword ? { 'authorization': 'Basic ' + Buffer.from('opencode:' + this.opencodePassword).toString('base64') } : {};
-    let lastCount = -1, lastChange = Date.now();
+    let lastLive = Date.now();
+    let lastCount = -1;
     while (Date.now() < deadline && !this.stopped) {
       await sleep(this.pollMs);
-      let count = null;
+      let live = 0;
       try {
-        const res = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/message`, {
-          headers: pollHdrs, signal: AbortSignal.timeout(15_000),
+        const s = await fetch(`${this.opencodeUrl}/api/session/${sessionId}`, {
+          headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
         });
-        if (res.status === 404) return true; // the session's gone — done
-        if (res.ok) count = ((await res.json()).data ?? []).length;
+        if (s.status === 404) return true; // the session's gone — done
+        if (s.ok) live = Math.max(live, (await s.json()).data?.time?.updated ?? 0);
       } catch (e) {
         warn(`the session poll failed: ${e.message}`);
       }
-      if (count != null) {
-        if (count !== lastCount) { lastCount = count; lastChange = Date.now(); }
-        if (Date.now() - lastChange > 180_000) {
-          warn(`the session stalled (${lastCount} messages, no change for 3 min) — interrupting`);
-          try {
-            await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
-              method: 'POST', headers: pollHdrs, signal: AbortSignal.timeout(15_000),
-            });
-          } catch (_) { /* best-effort — the session's going away either way */ }
-          return 'stalled';
+      try {
+        const m = await fetch(`${this.opencodeUrl}/api/session/${sessionId}/message`, {
+          headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
+        });
+        if (m.status === 404) return true;
+        if (m.ok) {
+          const msgs = (await m.json()).data ?? [];
+          const lastT = msgs.length ? (msgs[msgs.length - 1]?.time?.created ?? 0) : 0;
+          live = Math.max(live, lastT, msgs.length !== lastCount ? Date.now() : 0);
+          lastCount = msgs.length;
         }
+      } catch (e) {
+        warn(`the message poll failed: ${e.message}`);
+      }
+      if (live) lastLive = Math.max(lastLive, live);
+      if (Date.now() - lastLive > 180_000) {
+        warn(`the session stalled (no liveness for 3 min) — interrupting`);
+        try {
+          await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
+            method: 'POST', headers: this.authHdrs, signal: AbortSignal.timeout(15_000),
+          });
+        } catch (_) { /* best-effort — the session's going away either way */ }
+        return 'stalled';
       }
     }
     return 'idle';
