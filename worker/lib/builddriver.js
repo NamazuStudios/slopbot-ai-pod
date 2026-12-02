@@ -51,14 +51,19 @@ export class BuildDriver {
   }
 
   briefText(brief) {
-    // The task prompt: the agent reads AGENTS.md and works the brief via MCP.
+    // The task prompt: the brief is FULLY inline (the driver already holds
+    // the build — the slot is the reservation). The agent must NOT call
+    // builds.next: the round-trip costs a turn, and the opencode v2
+    // provider layer hangs on a session's SECOND model call (seen live,
+    // 100% of multi-turn sessions) — one-turn builds are the reliable kind.
     const prompt = brief?.prompt ?? brief?.text ?? '';
     const model = brief?.model ?? '';
     const notes = brief?.agentInstructions ?? brief?.agentNotes ?? '';
     return [
       'You are the SlopBot build agent. Read AGENTS.md in your working directory first.',
-      'Take THIS build via MCP (builds.next returns it — it is already reserved for you),',
-      'write the slop code per the brief, then create it via MCP (slops.create).',
+      'THIS build is already reserved for you — do NOT call builds.next (it would hang the session).',
+      'Write the slop code per the brief below, then create it via MCP (slops.create) —',
+      'ideally in a single turn: read the contract, write, create. Do not explore beyond the contract.',
       '',
       `The prompt: ${prompt}`,
       model && model !== 'agent default' ? `The model (for your own reference — report it in the meta): ${model}` : '',
