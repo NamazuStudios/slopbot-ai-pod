@@ -98,12 +98,12 @@ export class BuildDriver {
     return session.id;
   }
 
-  async waitSessionIdle(sessionId, timeoutMs = 1_800_000) {
+  async waitSessionIdle(sessionId, timeoutMs = 480_000) {
     // The completion signal is the ELM's buildDone broadcast — the worker's
     // relay exits the pod (exit 0) when it fires, so this wait just holds
     // the loop while the agent works. Poll the session's MESSAGES: the
     // count is the progress signal — a turn that produces no new message
-    // for 10 minutes is DEAD (the model stream hung, seen live: the agent
+    // for 3 minutes is DEAD (the model stream hung, seen live: the agent
     // went silent mid-build and sat there for hours). Interrupt it, fail
     // the build (the mulligan credits the burn back), let the queue drain.
     const deadline = Date.now() + timeoutMs;
@@ -123,8 +123,8 @@ export class BuildDriver {
       }
       if (count != null) {
         if (count !== lastCount) { lastCount = count; lastChange = Date.now(); }
-        if (Date.now() - lastChange > 600_000) {
-          warn(`the session stalled (${lastCount} messages, no change for 10 min) — interrupting`);
+        if (Date.now() - lastChange > 180_000) {
+          warn(`the session stalled (${lastCount} messages, no change for 3 min) — interrupting`);
           try {
             await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
               method: 'POST', headers: pollHdrs, signal: AbortSignal.timeout(15_000),
