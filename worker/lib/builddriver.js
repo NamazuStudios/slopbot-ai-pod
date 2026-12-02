@@ -98,7 +98,7 @@ export class BuildDriver {
     return session.id;
   }
 
-  async waitSessionIdle(sessionId, timeoutMs = 900_000) {
+  async waitSessionIdle(sessionId, timeoutMs = 1_800_000) {
     // The completion signal is the ELM's buildDone broadcast — the worker's
     // relay exits the pod (exit 0) when it fires, so this wait just holds
     // the loop while the agent works. Poll the session's MESSAGES: the
@@ -124,22 +124,17 @@ export class BuildDriver {
       if (count != null) {
         if (count !== lastCount) { lastCount = count; lastChange = Date.now(); }
         if (Date.now() - lastChange > 600_000) {
-          warn(`the session stalled (${lastCount} messages, no change for 10 min) — interrupting + failing the build`);
+          warn(`the session stalled (${lastCount} messages, no change for 10 min) — interrupting`);
           try {
             await fetch(`${this.opencodeUrl}/api/session/${sessionId}/interrupt`, {
               method: 'POST', headers: pollHdrs, signal: AbortSignal.timeout(15_000),
             });
           } catch (_) { /* best-effort — the session's going away either way */ }
-          try {
-            await this.mcpCall('builds.fail', { reason: 'the agent session stalled — no output for 10 minutes' });
-          } catch (e) {
-            warn(`builds.fail: ${e.message}`);
-          }
-          return false;
+          return 'stalled';
         }
       }
     }
-    return false;
+    return 'idle';
   }
 
   async run() {
@@ -155,10 +150,26 @@ export class BuildDriver {
         const text = result?.content?.[0]?.text ?? '';
         let brief = null;
         try { brief = text ? JSON.parse(text) : null; } catch (_) { brief = text ? { prompt: text } : null; }
-        if (!brief || brief.empty || brief.none) { await sleep(this.pollMs); continue; }
+        if (!brief || brief.empty || brief.none) { this.stallRun = 0; await sleep(this.pollMs); continue; }
         this.log('a brief is available — driving opencode');
         const sessionId = await this.opencodeSession(brief);
-        await this.waitSessionIdle(sessionId);
+        const outcome = await this.waitSessionIdle(sessionId);
+        if (outcome === 'stalled') {
+          // The turn died mid-flight (the model stream hung — seen live
+          // repeatedly at 25-50 messages). The generation slot still holds
+          // the brief, so builds.next re-serves it: drive a FRESH session —
+          // a free retry. Three consecutive stalls = the agent can't finish
+          // this build: fail it honestly (the mulligan credits the burn back).
+          this.stallRun = (this.stallRun ?? 0) + 1;
+          if (this.stallRun >= 3) {
+            this.log('3 consecutive stalled sessions — failing the build');
+            try { await this.mcpCall('builds.fail', { reason: 'the agent stalled in 3 consecutive sessions' }); } catch (e) { warn(`builds.fail: ${e.message}`); }
+            this.stallRun = 0;
+          }
+          await sleep(this.pollMs);
+          continue;
+        }
+        this.stallRun = 0;
         this.log('the session went idle — the ELM decides (the buildDone exits the pod)');
         await sleep(this.pollMs);
       } catch (e) {
