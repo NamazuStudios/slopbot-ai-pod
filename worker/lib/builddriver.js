@@ -276,14 +276,16 @@ export class BuildDriver {
       } else {
         runningSince = null;
       }
-      // Quiet.
+      // Quiet — and nudging is gated on the quiet being REAL: at least the
+      // full interval since the last agent output (a burst-then-hang cycle
+      // nudges from the hang's depth, never on the burst's heels).
       if (stallSince == null) stallSince = Date.now();
       if (Date.now() - stallSince >= NUDGE_STALL_LIMIT_MS) {
         this.log(`${nudges} nudges didn't revive it — ${NUDGE_STALL_LIMIT_MS / 60_000} min of consecutive quiet: failing the build`);
         await this.reportMetrics(itemId, sessionId, brief?.model);
         return 'stalled-out';
       }
-      if (Date.now() - lastNudge >= NUDGE_EVERY_MS) {
+      if (Date.now() - stallSince >= NUDGE_EVERY_MS && Date.now() - lastNudge >= NUDGE_EVERY_MS) {
         lastNudge = Date.now();
         nudges++;
         this.log(`stalled ${Math.round((Date.now() - stallSince) / 1000)}s — nudge #${nudges} (keep working, big dawg)`);
